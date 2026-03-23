@@ -1,0 +1,34 @@
+{
+  "proxyPort": 25565,
+  "backendHost": "127.0.0.1",
+  "backendPort": 25566,
+
+  "maxConnsPerIp": 5,
+  "connWindowMs": 10000,
+  "maxConcurrentPerIp": 3,
+  "maxConcurrentGlobal": 500,
+
+  "maxHandshakeSize": 512,
+  "enforceProtocolVersion": true,
+  "allowedProtocolVersions": [],
+
+  "banDurationMs": 600000,
+  "violationsBeforeBan": 3,
+  "whitelistedIps": ["127.0.0.1"],
+  "blacklistedIps": [],
+  "blockedCountries": [],
+
+  "antiReportEnabled": true,
+  "maxReportsPerWindow": 3,
+  "reportWindowMs": 60000,
+  "minPlaytimeForReport": 300,
+  "deduplicateReports": true,
+
+  "handshakeTimeoutMs": 5000,
+  "idleTimeoutMs": 300000,
+
+  "dashboardPort": 8080,
+
+  "logLevel": "info",
+  "logBlocked": true
+}
