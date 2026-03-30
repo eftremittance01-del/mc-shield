@@ -1,323 +1,236 @@
-/**
- * MC-Shield Dashboard
- *
- * Real-time HTTP dashboard to monitor your shield.
- * No React, no build step — just a simple HTTP server
- * that serves JSON stats + a single-page HTML dashboard.
- */
+// MC-Shield v2 — Web Dashboard
+// Real-time monitoring UI — no build step, pure HTTP server
 
-import http from 'node:http';
-import type { McProxy } from './proxy.js';
-import type { RateLimiter } from './rate-limiter.js';
-import type { ReportShield } from './report-shield.js';
-import type { ShieldConfig } from './config.js';
-import type { Logger } from 'pino';
+import http from 'http';
+import { getConfig, updateConfig } from './config.js';
+import { getServiceStates } from './watchdog.js';
+import { getAlerts, getUnacknowledgedCount, acknowledgeAlert, acknowledgeAll, emitAlert } from './alerts.js';
+import { getResourceSnapshot } from './resources.js';
 
-export class Dashboard {
-  private server: http.Server;
-  private config: ShieldConfig;
-  private proxy: McProxy;
-  private rateLimiter: RateLimiter;
-  private reportShield: ReportShield;
-  private log: Logger;
+let _server: http.Server | null = null;
 
-  constructor(
-    config: ShieldConfig,
-    proxy: McProxy,
-    rateLimiter: RateLimiter,
-    reportShield: ReportShield,
-    log: Logger,
-  ) {
-    this.config = config;
-    this.proxy = proxy;
-    this.rateLimiter = rateLimiter;
-    this.reportShield = reportShield;
-    this.log = log;
-
-    this.server = http.createServer((req, res) => this.handleRequest(req, res));
-  }
-
-  async start(): Promise<void> {
-    if (this.config.dashboardPort === 0) return;
-
-    return new Promise((resolve) => {
-      this.server.listen(this.config.dashboardPort, '127.0.0.1', () => {
-        this.log.info(`Dashboard at http://127.0.0.1:${this.config.dashboardPort}`);
-        resolve();
-      });
+export function startDashboard(port: number): void {
+    _server = http.createServer(handleRequest);
+    _server.listen(port, '0.0.0.0', () => {
+        console.log(`[DASHBOARD] Running on http://0.0.0.0:${port}`);
     });
-  }
+}
 
-  private handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+export function stopDashboard(): void {
+    if (_server) { _server.close(); _server = null; }
+}
+
+function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const url = req.url || '/';
+
     // CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-    const url = new URL(req.url || '/', `http://${req.headers.host}`);
-
-    if (req.method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(this.renderDashboard());
-      return;
+    // API routes
+    if (url === '/api/status') return jsonResponse(res, getStatus());
+    if (url === '/api/services') return jsonResponse(res, getServiceStates());
+    if (url === '/api/resources') return jsonResponse(res, getResourceSnapshot());
+    if (url === '/api/alerts') return jsonResponse(res, getAlerts(100));
+    if (url === '/api/alerts/count') return jsonResponse(res, { count: getUnacknowledgedCount() });
+    if (url.startsWith('/api/alerts/ack/') && req.method === 'POST') {
+        const id = parseInt(url.split('/').pop() || '0');
+        return jsonResponse(res, { ok: acknowledgeAlert(id) });
+    }
+    if (url === '/api/alerts/ack-all' && req.method === 'POST') {
+        acknowledgeAll();
+        return jsonResponse(res, { ok: true });
+    }
+    if (url === '/api/config' && req.method === 'GET') {
+        const config = getConfig();
+        // Don't expose sensitive tokens
+        const safe = { ...config, alerts: { ...config.alerts, telegram: { ...config.alerts.telegram, botToken: config.alerts.telegram.botToken ? '***' : '' } }, backup: { ...config.backup, githubToken: config.backup.githubToken ? '***' : '' } };
+        return jsonResponse(res, safe);
+    }
+    if (url === '/api/config' && req.method === 'POST') {
+        let body = '';
+        req.on('data', c => body += c);
+        req.on('end', () => {
+            try { updateConfig(JSON.parse(body)); jsonResponse(res, { ok: true }); }
+            catch (e) { jsonResponse(res, { error: String(e) }, 400); }
+        });
+        return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/stats') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(this.getAllStats(), null, 2));
-      return;
+    // Dashboard HTML
+    if (url === '/' || url === '/dashboard') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(dashboardHtml());
+        return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/bans') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(this.rateLimiter.getBannedIps()));
-      return;
-    }
+    res.writeHead(404); res.end('Not found');
+}
 
-    if (req.method === 'GET' && url.pathname === '/api/offenders') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(this.rateLimiter.getTopOffenders()));
-      return;
-    }
+function jsonResponse(res: http.ServerResponse, data: any, status = 200): void {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(data));
+}
 
-    if (req.method === 'GET' && url.pathname === '/api/report-evidence') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(this.reportShield.getEvidenceSummary(), null, 2));
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/ban') {
-      let body = '';
-      req.on('data', (c) => (body += c));
-      req.on('end', () => {
-        try {
-          const { ip, durationMs } = JSON.parse(body);
-          this.rateLimiter.banIp(ip, durationMs);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, ip }));
-        } catch {
-          res.writeHead(400);
-          res.end('invalid json');
-        }
-      });
-      return;
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/unban') {
-      let body = '';
-      req.on('data', (c) => (body += c));
-      req.on('end', () => {
-        try {
-          const { ip } = JSON.parse(body);
-          const result = this.rateLimiter.unbanIp(ip);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: result, ip }));
-        } catch {
-          res.writeHead(400);
-          res.end('invalid json');
-        }
-      });
-      return;
-    }
-
-    res.writeHead(404);
-    res.end('not found');
-  }
-
-  private getAllStats() {
+function getStatus() {
+    const services = getServiceStates();
+    const resources = getResourceSnapshot();
+    const alertCount = getUnacknowledgedCount();
+    const allUp = services.every(s => s.status === 'up');
     return {
-      proxy: this.proxy.getStats(),
-      reports: this.reportShield.stats,
-      config: {
-        proxyPort: this.config.proxyPort,
-        backendPort: this.config.backendPort,
-        maxConnsPerIp: this.config.maxConnsPerIp,
-        maxConcurrentGlobal: this.config.maxConcurrentGlobal,
-        banDurationMs: this.config.banDurationMs,
-      },
+        status: allUp ? 'healthy' : 'degraded',
+        services: services.length,
+        servicesUp: services.filter(s => s.status === 'up').length,
+        servicesDown: services.filter(s => s.status === 'down').length,
+        alerts: alertCount,
+        cpu: resources?.cpu.percent || 0,
+        ram: resources?.ram.percent || 0,
+        disk: resources?.disk.percent || 0,
+        uptime: resources?.uptime || 0,
     };
-  }
+}
 
-  private renderDashboard(): string {
+function dashboardHtml(): string {
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MC-Shield Dashboard</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MC-Shield v2 — Dashboard</title>
 <style>
-  * { margin:0; padding:0; box-sizing:border-box; }
-  body { font-family:'Courier New',monospace; background:#0a0a0a; color:#00ff41; padding:20px; }
-  h1 { text-align:center; font-size:2em; margin-bottom:20px; text-shadow:0 0 10px #00ff41; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-bottom:20px; }
-  .card { background:#111; border:1px solid #00ff41; border-radius:8px; padding:16px; }
-  .card h2 { font-size:1em; color:#00ff41; margin-bottom:12px; border-bottom:1px solid #333; padding-bottom:8px; }
-  .stat { display:flex; justify-content:space-between; margin:6px 0; }
-  .stat .label { color:#888; }
-  .stat .value { color:#00ff41; font-weight:bold; }
-  .stat .value.danger { color:#ff4141; }
-  .stat .value.warning { color:#ffaa00; }
-  table { width:100%; border-collapse:collapse; margin-top:8px; }
-  th,td { padding:6px 8px; text-align:left; border-bottom:1px solid #222; font-size:0.85em; }
-  th { color:#888; }
-  .bar { height:6px; background:#333; border-radius:3px; margin-top:4px; }
-  .bar-fill { height:100%; background:#00ff41; border-radius:3px; transition:width 0.5s; }
-  .btn { background:none; border:1px solid #00ff41; color:#00ff41; padding:4px 10px; cursor:pointer; font-family:inherit; font-size:0.8em; border-radius:4px; }
-  .btn:hover { background:#00ff41; color:#0a0a0a; }
-  .btn.danger { border-color:#ff4141; color:#ff4141; }
-  .btn.danger:hover { background:#ff4141; color:#0a0a0a; }
-  #status { text-align:center; margin-bottom:10px; font-size:0.85em; color:#888; }
-  .attack-indicator { text-align:center; padding:10px; margin-bottom:16px; border-radius:8px; font-weight:bold; font-size:1.2em; }
-  .attack-indicator.safe { background:#0a1a0a; border:1px solid #00ff41; color:#00ff41; }
-  .attack-indicator.warning { background:#1a1a0a; border:1px solid #ffaa00; color:#ffaa00; }
-  .attack-indicator.danger { background:#1a0a0a; border:1px solid #ff4141; color:#ff4141; animation:pulse 1s infinite; }
-  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.6} }
-  input { background:#222; border:1px solid #444; color:#00ff41; padding:4px 8px; font-family:inherit; border-radius:4px; }
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,'Segoe UI',sans-serif;background:#0a0a0f;color:#e0e0e0;min-height:100vh}
+.top{background:#12121a;border-bottom:1px solid #1e1e2e;padding:16px 24px;display:flex;align-items:center;justify-content:space-between}
+.top h1{font-size:18px;font-weight:700;color:#fff;display:flex;align-items:center;gap:10px}
+.top h1 span{color:#d4a853;font-size:12px;background:rgba(212,168,83,0.15);padding:2px 8px;border-radius:12px}
+.bell{position:relative;cursor:pointer;font-size:20px;padding:8px}
+.bell-badge{position:absolute;top:2px;right:2px;background:#ef4444;color:#fff;font-size:10px;font-weight:700;min-width:18px;height:18px;border-radius:9px;display:flex;align-items:center;justify-content:center;padding:0 4px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;padding:24px}
+.card{background:#12121a;border:1px solid #1e1e2e;border-radius:12px;padding:20px}
+.card h3{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#666;margin-bottom:12px}
+.stat{font-size:32px;font-weight:700;color:#fff}
+.stat.green{color:#22c55e}.stat.yellow{color:#eab308}.stat.red{color:#ef4444}
+.bar{height:8px;background:#1e1e2e;border-radius:4px;margin-top:8px;overflow:hidden}
+.bar-fill{height:100%;border-radius:4px;transition:width 0.5s}
+.bar-fill.green{background:#22c55e}.bar-fill.yellow{background:#eab308}.bar-fill.red{background:#ef4444}
+.svc{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #1a1a2e}
+.svc:last-child{border:none}
+.dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
+.dot.up{background:#22c55e;box-shadow:0 0 8px rgba(34,197,94,0.4)}
+.dot.down{background:#ef4444;box-shadow:0 0 8px rgba(239,68,68,0.4);animation:pulse 1.5s infinite}
+.dot.unknown{background:#666}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
+.svc-name{font-weight:600;font-size:14px;color:#fff;flex:1}
+.svc-uptime{font-size:12px;color:#666}
+.svc-ms{font-size:11px;color:#444}
+.alert-list{max-height:300px;overflow-y:auto}
+.alert{padding:10px 12px;border-bottom:1px solid #1a1a2e;display:flex;gap:10px;align-items:flex-start;cursor:pointer}
+.alert:hover{background:rgba(255,255,255,0.02)}
+.alert.unread{border-left:3px solid #d4a853}
+.alert-icon{font-size:14px;flex-shrink:0;margin-top:2px}
+.alert-body{flex:1}
+.alert-title{font-size:13px;font-weight:600;color:#fff}
+.alert-msg{font-size:11px;color:#666;margin-top:2px}
+.alert-time{font-size:10px;color:#444;margin-top:4px}
+.critical .alert-icon{color:#ef4444}
+.warning .alert-icon{color:#eab308}
+.info .alert-icon{color:#3b82f6}
+.full{grid-column:1/-1}
+.settings-link{color:#d4a853;font-size:12px;text-decoration:none;padding:6px 12px;border:1px solid rgba(212,168,83,0.3);border-radius:6px}
+.settings-link:hover{background:rgba(212,168,83,0.1)}
 </style>
 </head>
 <body>
-
-<h1>MC-SHIELD</h1>
-<div id="status">connecting...</div>
-<div id="attack-indicator" class="attack-indicator safe">NORMAL</div>
-
-<div class="grid">
-  <div class="card">
-    <h2>CONNECTIONS</h2>
-    <div class="stat"><span class="label">Active</span><span class="value" id="conn-active">-</span></div>
-    <div class="stat"><span class="label">Total</span><span class="value" id="conn-total">-</span></div>
-    <div class="stat"><span class="label">Blocked</span><span class="value danger" id="conn-blocked">-</span></div>
-    <div class="stat"><span class="label">Block Rate</span><span class="value" id="conn-rate">-</span></div>
-    <div class="bar"><div class="bar-fill" id="conn-bar" style="width:0%"></div></div>
-  </div>
-
-  <div class="card">
-    <h2>RATE LIMITER</h2>
-    <div class="stat"><span class="label">Tracked IPs</span><span class="value" id="rl-tracked">-</span></div>
-    <div class="stat"><span class="label">Active Bans</span><span class="value danger" id="rl-bans">-</span></div>
-    <div class="stat"><span class="label">Total Banned</span><span class="value" id="rl-total-banned">-</span></div>
-  </div>
-
-  <div class="card">
-    <h2>REPORT SHIELD</h2>
-    <div class="stat"><span class="label">Total Reports</span><span class="value" id="rpt-total">-</span></div>
-    <div class="stat"><span class="label">Blocked</span><span class="value danger" id="rpt-blocked">-</span></div>
-    <div class="stat"><span class="label">Legitimate</span><span class="value" id="rpt-legit">-</span></div>
-    <div class="stat"><span class="label">Bot Patterns</span><span class="value warning" id="rpt-bots">-</span></div>
-  </div>
-
-  <div class="card">
-    <h2>BANDWIDTH</h2>
-    <div class="stat"><span class="label">In</span><span class="value" id="bw-in">-</span></div>
-    <div class="stat"><span class="label">Out</span><span class="value" id="bw-out">-</span></div>
-    <div class="stat"><span class="label">Uptime</span><span class="value" id="uptime">-</span></div>
-  </div>
-</div>
-
-<div class="grid">
-  <div class="card">
-    <h2>BLOCK REASONS</h2>
-    <table>
-      <thead><tr><th>Reason</th><th>Count</th></tr></thead>
-      <tbody id="block-reasons"></tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>VERSION DISTRIBUTION</h2>
-    <table>
-      <thead><tr><th>Version</th><th>Connections</th></tr></thead>
-      <tbody id="versions"></tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>TOP OFFENDERS</h2>
-    <table>
-      <thead><tr><th>IP</th><th>Violations</th><th>Banned</th><th>Action</th></tr></thead>
-      <tbody id="offenders"></tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>MANUAL BAN</h2>
-    <div style="display:flex;gap:8px;margin-top:8px;">
-      <input type="text" id="ban-ip" placeholder="IP address" style="flex:1">
-      <button class="btn danger" onclick="manualBan()">BAN</button>
+<div class="top">
+    <h1>MC-Shield <span>v2</span></h1>
+    <div style="display:flex;gap:16px;align-items:center">
+        <a href="#" class="settings-link" onclick="showSettings()">Settings</a>
+        <div class="bell" onclick="showAlerts()">&#128276;<div class="bell-badge" id="alertBadge">0</div></div>
     </div>
-    <div style="margin-top:12px;">
-      <button class="btn" onclick="exportEvidence()">Export Report Evidence</button>
-    </div>
-  </div>
 </div>
-
+<div class="grid" id="main">
+    <div class="card">
+        <h3>System Status</h3>
+        <div id="statusText" class="stat green">Healthy</div>
+    </div>
+    <div class="card">
+        <h3>CPU</h3>
+        <div id="cpuVal" class="stat">0%</div>
+        <div class="bar"><div class="bar-fill green" id="cpuBar" style="width:0%"></div></div>
+    </div>
+    <div class="card">
+        <h3>RAM</h3>
+        <div id="ramVal" class="stat">0%</div>
+        <div class="bar"><div class="bar-fill green" id="ramBar" style="width:0%"></div></div>
+    </div>
+    <div class="card">
+        <h3>Disk</h3>
+        <div id="diskVal" class="stat">0%</div>
+        <div class="bar"><div class="bar-fill green" id="diskBar" style="width:0%"></div></div>
+    </div>
+    <div class="card full">
+        <h3>Services</h3>
+        <div id="servicesList"></div>
+    </div>
+    <div class="card full">
+        <h3>Recent Alerts <button onclick="ackAll()" style="float:right;background:none;border:1px solid #333;color:#888;padding:2px 10px;border-radius:4px;font-size:11px;cursor:pointer">Mark all read</button></h3>
+        <div class="alert-list" id="alertList"></div>
+    </div>
+</div>
 <script>
-function fmt(n){if(n>=1e9)return (n/1e9).toFixed(1)+'GB';if(n>=1e6)return (n/1e6).toFixed(1)+'MB';if(n>=1e3)return (n/1e3).toFixed(1)+'KB';return n+'B';}
-function fmtTime(s){const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h>0?h+'h '+m+'m':m+'m '+s%60+'s';}
-
-async function refresh(){
-  try{
-    const [statsRes,offendersRes]=await Promise.all([fetch('/api/stats'),fetch('/api/offenders')]);
-    const stats=await statsRes.json();
-    const offenders=await offendersRes.json();
-
-    const p=stats.proxy;
-    document.getElementById('conn-active').textContent=p.connections.active;
-    document.getElementById('conn-total').textContent=p.connections.total;
-    document.getElementById('conn-blocked').textContent=p.connections.blocked;
-    const rate=p.connections.total>0?((p.connections.blocked/p.connections.total)*100).toFixed(1)+'%':'0%';
-    document.getElementById('conn-rate').textContent=rate;
-    const pct=Math.min(100,(p.connections.active/stats.config.maxConcurrentGlobal)*100);
-    document.getElementById('conn-bar').style.width=pct+'%';
-
-    document.getElementById('rl-tracked').textContent=p.rateLimiter.trackedIps;
-    document.getElementById('rl-bans').textContent=p.rateLimiter.activeBans;
-    document.getElementById('rl-total-banned').textContent=p.rateLimiter.totalBanned;
-
-    const r=stats.reports;
-    document.getElementById('rpt-total').textContent=r.totalReports;
-    document.getElementById('rpt-blocked').textContent=r.blockedReports;
-    document.getElementById('rpt-legit').textContent=r.legitimateReports;
-    document.getElementById('rpt-bots').textContent=r.botPatternsDetected;
-
-    document.getElementById('bw-in').textContent=fmt(p.bandwidth.bytesIn);
-    document.getElementById('bw-out').textContent=fmt(p.bandwidth.bytesOut);
-    document.getElementById('uptime').textContent=fmtTime(p.uptime);
-
-    // Block reasons
-    const br=document.getElementById('block-reasons');
-    br.innerHTML=Object.entries(p.rateLimiter.blocksByReason).sort((a,b)=>b[1]-a[1]).map(([r,c])=>'<tr><td>'+r+'</td><td>'+c+'</td></tr>').join('');
-
-    // Versions
-    const vt=document.getElementById('versions');
-    vt.innerHTML=Object.entries(p.connections.byVersion).sort((a,b)=>b[1]-a[1]).map(([v,c])=>'<tr><td>'+v+'</td><td>'+c+'</td></tr>').join('');
-
-    // Offenders
-    const ot=document.getElementById('offenders');
-    ot.innerHTML=offenders.map(o=>'<tr><td>'+o.ip+'</td><td>'+o.violations+'</td><td>'+(o.banned?'YES':'no')+'</td><td>'+(o.banned?'<button class="btn" onclick="unban(\\''+o.ip+'\\')">unban</button>':'<button class="btn danger" onclick="ban(\\''+o.ip+'\\')">ban</button>')+'</td></tr>').join('');
-
-    // Attack indicator
-    const blockRate=p.connections.total>0?p.connections.blocked/p.connections.total:0;
-    const ind=document.getElementById('attack-indicator');
-    if(blockRate>0.5||p.rateLimiter.activeBans>10){ind.className='attack-indicator danger';ind.textContent='UNDER ATTACK — '+p.rateLimiter.activeBans+' IPs banned';}
-    else if(blockRate>0.2||p.rateLimiter.activeBans>3){ind.className='attack-indicator warning';ind.textContent='ELEVATED THREAT';}
-    else{ind.className='attack-indicator safe';ind.textContent='NORMAL';}
-
-    document.getElementById('status').textContent='Last update: '+new Date().toLocaleTimeString();
-  }catch(e){
-    document.getElementById('status').textContent='Error: '+e.message;
-  }
+function formatUptime(s){if(!s)return'—';if(s<60)return s+'s';if(s<3600)return Math.floor(s/60)+'m';if(s<86400)return Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m';return Math.floor(s/86400)+'d '+Math.floor((s%86400)/3600)+'h'}
+function barColor(pct){return pct>90?'red':pct>70?'yellow':'green'}
+function refresh(){
+    fetch('/api/status').then(r=>r.json()).then(d=>{
+        document.getElementById('statusText').textContent=d.status==='healthy'?'Healthy':'Degraded';
+        document.getElementById('statusText').className='stat '+(d.status==='healthy'?'green':'red');
+        ['cpu','ram','disk'].forEach(k=>{
+            var v=Math.round(d[k]);
+            document.getElementById(k+'Val').textContent=v+'%';
+            document.getElementById(k+'Val').className='stat '+barColor(v);
+            document.getElementById(k+'Bar').style.width=v+'%';
+            document.getElementById(k+'Bar').className='bar-fill '+barColor(v);
+        });
+    }).catch(()=>{});
+    fetch('/api/services').then(r=>r.json()).then(svcs=>{
+        var h='';
+        svcs.forEach(function(s){
+            h+='<div class="svc"><div class="dot '+(s.status==='up'?'up':s.status==='down'?'down':'unknown')+'"></div>';
+            h+='<span class="svc-name">'+s.name+'</span>';
+            h+='<span class="svc-uptime">'+formatUptime(s.uptimeSeconds)+'</span>';
+            if(s.responseTimeMs!==null)h+='<span class="svc-ms">'+s.responseTimeMs+'ms</span>';
+            if(s.totalRestarts>0)h+='<span style="color:#ef4444;font-size:11px">'+s.totalRestarts+' restarts</span>';
+            h+='</div>';
+        });
+        document.getElementById('servicesList').innerHTML=h||'<div style="color:#666;font-size:13px">No services configured</div>';
+    }).catch(()=>{});
+    fetch('/api/alerts').then(r=>r.json()).then(alerts=>{
+        var h='';
+        alerts.slice(0,50).forEach(function(a){
+            var icon=a.level==='critical'?'&#9888;':a.level==='warning'?'&#9888;':'&#8505;';
+            var time=new Date(a.timestamp).toLocaleTimeString();
+            h+='<div class="alert '+a.level+(a.acknowledged?'':' unread')+'" onclick="ack('+a.id+')">';
+            h+='<div class="alert-icon">'+icon+'</div>';
+            h+='<div class="alert-body"><div class="alert-title">'+a.title+'</div>';
+            h+='<div class="alert-msg">'+a.message+'</div>';
+            h+='<div class="alert-time">'+time+'</div></div></div>';
+        });
+        document.getElementById('alertList').innerHTML=h||'<div style="color:#666;font-size:13px;padding:16px">No alerts</div>';
+    }).catch(()=>{});
+    fetch('/api/alerts/count').then(r=>r.json()).then(d=>{
+        var b=document.getElementById('alertBadge');
+        b.textContent=d.count;
+        b.style.display=d.count>0?'flex':'none';
+    }).catch(()=>{});
 }
-
-async function ban(ip){await fetch('/api/ban',{method:'POST',body:JSON.stringify({ip})});refresh();}
-async function unban(ip){await fetch('/api/unban',{method:'POST',body:JSON.stringify({ip})});refresh();}
-function manualBan(){const ip=document.getElementById('ban-ip').value.trim();if(ip)ban(ip);}
-async function exportEvidence(){const r=await fetch('/api/report-evidence');const d=await r.json();const w=window.open('','_blank');w.document.write('<pre>'+JSON.stringify(d,null,2)+'</pre>');}
-
+function ack(id){fetch('/api/alerts/ack/'+id,{method:'POST'}).then(refresh)}
+function ackAll(){fetch('/api/alerts/ack-all',{method:'POST'}).then(refresh)}
+function showAlerts(){document.getElementById('alertList').scrollIntoView({behavior:'smooth'})}
+function showSettings(){alert('Settings: Configure in shield.config.json or via API POST /api/config')}
 refresh();
-setInterval(refresh,2000);
+setInterval(refresh,3000);
 </script>
 </body>
 </html>`;
-  }
 }

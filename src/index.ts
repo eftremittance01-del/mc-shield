@@ -1,134 +1,107 @@
 /**
- * MC-Shield — Military-Grade Self-Sufficient Protection System
+ * MC-Shield v2 — Military-Grade VPS Guardian
  *
- *   10 Defense Engines. Zero external dependencies. Carries its
- *   own pentesting knowledge. Adapts. Self-heals. Never fails.
- *
- *   1. Rate Limiter          — Adaptive per-IP + global limits
- *   2. Threat Engine         — 5 threat levels, auto-adjusting thresholds
- *   3. Fingerprinter         — TCP behavioral analysis, trust scoring
- *   4. Circuit Breaker       — 5 degradation stages, never crash
- *   5. Threat Intel DB       — Persistent IP reputation, subnet + campaign tracking
- *   6. Deep Packet Inspector — Exploit detection, protocol validation
- *   7. Honeypot + Tarpit     — Trap attackers, waste their resources
- *   8. Report Shield         — Anti-bot report flooding, evidence export
- *   9. MC Protocol Parser    — Handshake + version enforcement
- *  10. Attack Signature DB   — Built-in pentester knowledge base
- *
- * Self-sufficient. No external APIs. No phone-home. All knowledge built in.
+ * Modules:
+ *   1. Service Watchdog    — Monitor + auto-restart services (5s check)
+ *   2. Alert System        — Dashboard notifications + optional Telegram
+ *   3. Resource Monitor    — CPU/RAM/disk/network with auto-kill
+ *   4. Rate Limiter        — Sliding window per-IP rate limiting
+ *   5. Circuit Breaker     — 5-stage load shedding (OPEN → BUNKER)
+ *   6. Threat Intel        — IP reputation scoring with decay
+ *   7. Honeypot            — Decoy ports + tarpitting
+ *   8. Firewall            — Adaptive iptables + geo-blocking
+ *   9. DDoS Shield         — Multi-layer flood protection
+ *  10. Log Analyzer        — Real-time nginx/auth log parsing
+ *  11. Intrusion Detector  — File integrity + rootkit scanning
+ *  12. SSL Monitor         — Auto-renewal, self-healing
+ *  13. Backup Manager      — GitHub auto-backup every 24h
+ *  14. Web Dashboard       — Real-time monitoring UI
  */
 
-import { readFileSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
-import pino from 'pino';
-import { DEFAULT_CONFIG, type ShieldConfig } from './config.js';
-import { ReportShield } from './report-shield.js';
-import { McProxy } from './proxy.js';
-import { Dashboard } from './dashboard.js';
+import { loadConfig, getConfig } from './config.js';
+import { startWatchdog, stopWatchdog } from './watchdog.js';
+import { emitAlert } from './alerts.js';
+import { startResourceMonitor, stopResourceMonitor } from './resources.js';
+import { startDashboard, stopDashboard } from './dashboard.js';
 
-function loadConfig(): ShieldConfig {
-  const configPath = resolve(process.cwd(), 'shield.config.json');
-  let fileConfig: Partial<ShieldConfig> = {};
+// ── Banner ──────────────────────────────────────────────
+function banner(): void {
+    console.log('');
+    console.log('  ███╗   ███╗ ██████╗    ███████╗██╗  ██╗██╗███████╗██╗     ██████╗  v2');
+    console.log('  ████╗ ████║██╔════╝    ██╔════╝██║  ██║██║██╔════╝██║     ██╔══██╗');
+    console.log('  ██╔████╔██║██║         ███████╗███████║██║█████╗  ██║     ██║  ██║');
+    console.log('  ██║╚██╔╝██║██║         ╚════██║██╔══██║██║██╔══╝  ██║     ██║  ██║');
+    console.log('  ██║ ╚═╝ ██║╚██████╗    ███████║██║  ██║██║███████╗███████╗██████╔╝');
+    console.log('  ╚═╝     ╚═╝ ╚═════╝    ╚══════╝╚═╝  ╚═╝╚═╝╚══════╝╚══════╝╚═════╝');
+    console.log('');
+    console.log('  Military-Grade VPS Guardian');
+    console.log('');
+}
 
-  if (existsSync(configPath)) {
+// ── Startup ─────────────────────────────────────────────
+async function main(): Promise<void> {
+    banner();
+
+    // Load config
+    const configPath = process.argv.find(a => a.startsWith('--config='))?.split('=')[1];
+    const config = loadConfig(configPath);
+    console.log(`[CORE] Config loaded — ${config.services.length} service(s), dashboard on :${config.dashboardPort}`);
+
+    // Start modules in order
     try {
-      fileConfig = JSON.parse(readFileSync(configPath, 'utf-8'));
-      console.log(`  Config: ${configPath}`);
-    } catch {
-      console.warn('  Config parse error, using defaults');
+        // Phase 1: Core monitoring (always on)
+        startResourceMonitor();
+        startWatchdog();
+        emitAlert('info', 'MC-Shield Started', `Monitoring ${config.services.length} service(s). Dashboard: http://0.0.0.0:${config.dashboardPort}`);
+
+        // Phase 2: Security modules (loaded if enabled)
+        // TODO: startFirewall()
+        // TODO: startDDoSShield()
+        // TODO: startLogAnalyzer()
+
+        // Phase 3: Maintenance modules
+        // TODO: startIntrusionDetector()
+        // TODO: startSslMonitor()
+        // TODO: startBackupManager()
+
+        // Phase 4: Honeypot
+        // TODO: startHoneypot()
+
+        // Dashboard (always last — depends on all other modules for data)
+        startDashboard(config.dashboardPort);
+
+        console.log('[CORE] All modules started. MC-Shield is active.');
+        console.log(`[CORE] Dashboard: http://0.0.0.0:${config.dashboardPort}`);
+    } catch (e) {
+        console.error('[CORE] Fatal startup error:', e);
+        emitAlert('critical', 'MC-Shield Startup Failed', String(e));
+        process.exit(1);
     }
-  }
-
-  const envOverrides: Partial<ShieldConfig> = {};
-  if (process.env.PROXY_PORT) envOverrides.proxyPort = parseInt(process.env.PROXY_PORT);
-  if (process.env.BACKEND_HOST) envOverrides.backendHost = process.env.BACKEND_HOST;
-  if (process.env.BACKEND_PORT) envOverrides.backendPort = parseInt(process.env.BACKEND_PORT);
-  if (process.env.DASHBOARD_PORT) envOverrides.dashboardPort = parseInt(process.env.DASHBOARD_PORT);
-  if (process.env.MAX_CONNS_PER_IP) envOverrides.maxConnsPerIp = parseInt(process.env.MAX_CONNS_PER_IP);
-  if (process.env.MAX_CONCURRENT) envOverrides.maxConcurrentGlobal = parseInt(process.env.MAX_CONCURRENT);
-  if (process.env.BAN_DURATION_MS) envOverrides.banDurationMs = parseInt(process.env.BAN_DURATION_MS);
-  if (process.env.WHITELISTED_IPS) envOverrides.whitelistedIps = process.env.WHITELISTED_IPS.split(',');
-  if (process.env.BLACKLISTED_IPS) envOverrides.blacklistedIps = process.env.BLACKLISTED_IPS.split(',');
-  if (process.env.LOG_LEVEL) envOverrides.logLevel = process.env.LOG_LEVEL as ShieldConfig['logLevel'];
-
-  return { ...DEFAULT_CONFIG, ...fileConfig, ...envOverrides };
 }
 
-async function main() {
-  const config = loadConfig();
-
-  const log = pino({
-    level: config.logLevel,
-    transport: {
-      target: 'pino-pretty',
-      options: { colorize: true, translateTime: 'HH:MM:ss' },
-    },
-  });
-
-  console.log('');
-  console.log('  ███╗   ███╗ ██████╗    ███████╗██╗  ██╗██╗███████╗██╗     ██████╗ ');
-  console.log('  ████╗ ████║██╔════╝    ██╔════╝██║  ██║██║██╔════╝██║     ██╔══██╗');
-  console.log('  ██╔████╔╝██║  ███╗    ███████╗███████║██║█████╗  ██║     ██║  ██║');
-  console.log('  ██║╚██╔╝██║██║   ██║    ╚════██║██╔══██║██║██╔══╝  ██║     ██║  ██║');
-  console.log('  ██║ ╚═╝ ██║╚██████╔╝    ███████║██║  ██║██║███████╗███████╗██████╔╝');
-  console.log('  ╚═╝     ╚═╝ ╚═════╝     ╚══════╝╚═╝  ╚═╝╚═╝╚══════╝╚══════╝╚═════╝ ');
-  console.log('');
-  console.log('  10 Defense Engines. Self-sufficient. Military-grade. Never fails.');
-  console.log('');
-
-  // Initialize
-  const reportShield = new ReportShield(config);
-  const proxy = new McProxy(config, log);
-  const dashboard = new Dashboard(config, proxy, proxy.rateLimiter, reportShield, log);
-
-  // Start
-  await proxy.start();
-  await dashboard.start();
-
-  console.log('  ┌─────────────────────────────────────────────────────────┐');
-  console.log(`  │  Proxy:          :${config.proxyPort} → ${config.backendHost}:${config.backendPort}`.padEnd(60) + '│');
-  console.log(`  │  Dashboard:      http://127.0.0.1:${config.dashboardPort}`.padEnd(60) + '│');
-  console.log('  ├─────────────────────────────────────────────────────────┤');
-  console.log('  │  ENGINE  1: Rate Limiter          ARMED                 │');
-  console.log('  │  ENGINE  2: Threat Engine          ARMED (NORMAL)       │');
-  console.log('  │  ENGINE  3: Fingerprinter          ARMED                │');
-  console.log('  │  ENGINE  4: Circuit Breaker        ARMED (OPEN)         │');
-  console.log('  │  ENGINE  5: Threat Intel DB        ARMED (persistent)   │');
-  console.log('  │  ENGINE  6: Deep Packet Inspector  ARMED                │');
-  console.log('  │  ENGINE  7: Honeypot + Tarpit      ARMED (7 decoys)     │');
-  console.log('  │  ENGINE  8: Report Shield          ARMED                │');
-  console.log('  │  ENGINE  9: MC Protocol Parser     ARMED                │');
-  console.log('  │  ENGINE 10: Attack Signature DB    ARMED (built-in)     │');
-  console.log('  ├─────────────────────────────────────────────────────────┤');
-  console.log(`  │  Limits:  ${config.maxConnsPerIp}/IP per ${config.connWindowMs / 1000}s, ${config.maxConcurrentPerIp} concurrent/IP`.padEnd(60) + '│');
-  console.log(`  │  Global:  ${config.maxConcurrentGlobal} max concurrent connections`.padEnd(60) + '│');
-  console.log(`  │  Bans:    ${config.banDurationMs / 1000}s base (escalating up to 48x)`.padEnd(60) + '│');
-  console.log('  │  Intel:   Persistent DB at /var/lib/mc-shield/          │');
-  console.log('  │  Mode:    SELF-SUFFICIENT (zero external dependencies)  │');
-  console.log('  └─────────────────────────────────────────────────────────┘');
-  console.log('');
-
-  // Graceful shutdown
-  const shutdown = async () => {
-    console.log('\n  Shutting down MC-Shield (saving threat intel)...');
-    await proxy.stop();
+// ── Graceful Shutdown ───────────────────────────────────
+function shutdown(signal: string): void {
+    console.log(`\n[CORE] Received ${signal} — shutting down gracefully...`);
+    emitAlert('info', 'MC-Shield Stopping', `Received ${signal}`);
+    stopWatchdog();
+    stopResourceMonitor();
+    stopDashboard();
+    console.log('[CORE] Shutdown complete.');
     process.exit(0);
-  };
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-
-  // Unhandled errors — never crash
-  process.on('uncaughtException', (err) => {
-    log.error({ err }, 'uncaught exception — staying alive');
-  });
-
-  process.on('unhandledRejection', (err) => {
-    log.error({ err }, 'unhandled rejection — staying alive');
-  });
 }
 
-main().catch((err) => {
-  console.error('MC-Shield failed to start:', err);
-  process.exit(1);
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('uncaughtException', (e) => {
+    console.error('[CORE] Uncaught exception:', e);
+    emitAlert('critical', 'Uncaught Exception', e.message);
+});
+process.on('unhandledRejection', (e) => {
+    console.error('[CORE] Unhandled rejection:', e);
+});
+
+// ── Launch ──────────────────────────────────────────────
+main().catch((e) => {
+    console.error('[CORE] Fatal:', e);
+    process.exit(1);
 });

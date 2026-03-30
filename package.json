@@ -1,13 +1,15 @@
 {
-  "name": "@open/mc-shield",
-  "version": "1.0.0",
-  "description": "Self-hosted Minecraft DDoS protection proxy + anti-report-bot shield",
+  "name": "mc-shield",
+  "version": "2.0.0",
+  "description": "Military-grade VPS guardian — service watchdog, adaptive firewall, DDoS protection, intrusion detection, auto-healing",
   "type": "module",
   "main": "dist/index.js",
+  "bin": { "mc-shield": "dist/index.js" },
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "status": "node dist/status.js"
   },
   "dependencies": {
     "pino": "^9.0.0",

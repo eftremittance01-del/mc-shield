@@ -1,34 +1,47 @@
 {
-  "proxyPort": 25565,
-  "backendHost": "127.0.0.1",
-  "backendPort": 25566,
-
-  "maxConnsPerIp": 5,
-  "connWindowMs": 10000,
-  "maxConcurrentPerIp": 3,
-  "maxConcurrentGlobal": 500,
-
-  "maxHandshakeSize": 512,
-  "enforceProtocolVersion": true,
-  "allowedProtocolVersions": [],
-
-  "banDurationMs": 600000,
-  "violationsBeforeBan": 3,
-  "whitelistedIps": ["127.0.0.1"],
-  "blacklistedIps": [],
-  "blockedCountries": [],
-
-  "antiReportEnabled": true,
-  "maxReportsPerWindow": 3,
-  "reportWindowMs": 60000,
-  "minPlaytimeForReport": 300,
-  "deduplicateReports": true,
-
-  "handshakeTimeoutMs": 5000,
-  "idleTimeoutMs": 300000,
-
-  "dashboardPort": 8080,
-
+  "services": [
+    { "name": "nginx", "type": "systemd", "check": "systemctl is-active nginx", "restartCmd": "systemctl restart nginx" }
+  ],
+  "firewall": {
+    "enabled": true,
+    "geoBlock": [],
+    "rateLimitPerIp": { "http": 100, "ssh": 5 },
+    "whitelistedIps": ["127.0.0.1"],
+    "blacklistedIps": [],
+    "autoBanThreshold": 20
+  },
+  "alerts": {
+    "telegram": { "botToken": "", "chatId": "", "enabled": false },
+    "dashboardNotifications": true,
+    "rateLimitMinutes": 5
+  },
+  "backup": {
+    "enabled": false,
+    "githubRepo": "",
+    "githubToken": "",
+    "paths": [],
+    "intervalHours": 24,
+    "retentionDays": 7
+  },
+  "resources": {
+    "cpuAlertPercent": 90,
+    "ramAlertPercent": 85,
+    "diskAlertPercent": 90,
+    "killRunawayAfterSeconds": 60,
+    "checkIntervalMs": 10000
+  },
+  "ssl": {
+    "enabled": true,
+    "checkIntervalHours": 6,
+    "autoRenewDaysBeforeExpiry": 14
+  },
+  "honeypot": {
+    "enabled": true,
+    "decoyPorts": [3306, 6379, 27017, 5432, 9200],
+    "tarpitDelayMs": 30000
+  },
+  "dashboardPort": 9090,
   "logLevel": "info",
-  "logBlocked": true
+  "dataDir": "/var/lib/mc-shield",
+  "watchdogIntervalMs": 5000
 }
