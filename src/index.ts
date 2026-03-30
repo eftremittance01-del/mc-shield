@@ -23,6 +23,12 @@ import { startWatchdog, stopWatchdog } from './watchdog.js';
 import { emitAlert } from './alerts.js';
 import { startResourceMonitor, stopResourceMonitor } from './resources.js';
 import { startDashboard, stopDashboard } from './dashboard.js';
+import { startFirewall, stopFirewall } from './firewall.js';
+import { startDDoSShield, stopDDoSShield } from './ddos-shield.js';
+import { startLogAnalyzer, stopLogAnalyzer } from './log-analyzer.js';
+import { startIntrusionDetector, stopIntrusionDetector } from './intrusion.js';
+import { startSslMonitor, stopSslMonitor } from './ssl-monitor.js';
+import { startBackupManager, stopBackupManager } from './backup.js';
 
 // ── Banner ──────────────────────────────────────────────
 function banner(): void {
@@ -54,18 +60,15 @@ async function main(): Promise<void> {
         startWatchdog();
         emitAlert('info', 'MC-Shield Started', `Monitoring ${config.services.length} service(s). Dashboard: http://0.0.0.0:${config.dashboardPort}`);
 
-        // Phase 2: Security modules (loaded if enabled)
-        // TODO: startFirewall()
-        // TODO: startDDoSShield()
-        // TODO: startLogAnalyzer()
+        // Phase 2: Security modules
+        await startFirewall();
+        startDDoSShield();
+        startLogAnalyzer();
 
         // Phase 3: Maintenance modules
-        // TODO: startIntrusionDetector()
-        // TODO: startSslMonitor()
-        // TODO: startBackupManager()
-
-        // Phase 4: Honeypot
-        // TODO: startHoneypot()
+        startIntrusionDetector();
+        startSslMonitor();
+        startBackupManager();
 
         // Dashboard (always last — depends on all other modules for data)
         startDashboard(config.dashboardPort);
@@ -83,6 +86,12 @@ async function main(): Promise<void> {
 function shutdown(signal: string): void {
     console.log(`\n[CORE] Received ${signal} — shutting down gracefully...`);
     emitAlert('info', 'MC-Shield Stopping', `Received ${signal}`);
+    stopBackupManager();
+    stopSslMonitor();
+    stopIntrusionDetector();
+    stopLogAnalyzer();
+    stopDDoSShield();
+    stopFirewall();
     stopWatchdog();
     stopResourceMonitor();
     stopDashboard();
