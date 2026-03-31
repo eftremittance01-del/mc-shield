@@ -16,6 +16,18 @@ interface BanRecord {
     expiresAt: number;
 }
 
+function isValidIp(ip: string): boolean {
+    return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip) &&
+        ip.split('.').every(n => { const v = parseInt(n); return v >= 0 && v <= 255; });
+}
+
+function isValidCidr(cidr: string): boolean {
+    const parts = cidr.split('/');
+    if (parts.length !== 2) return false;
+    const prefix = parseInt(parts[1]);
+    return isValidIp(parts[0]) && prefix >= 0 && prefix <= 32;
+}
+
 const _bans = new Map<string, BanRecord>();
 let _interval: NodeJS.Timeout | null = null;
 let _initialized = false;
@@ -30,6 +42,17 @@ export async function startFirewall(): Promise<void> {
     console.log('[FIREWALL] Starting adaptive firewall...');
 
     await initIptables();
+
+    // Auto-whitelist server's own IP so it never bans itself
+    try {
+        const { stdout } = await execAsync('curl -s --max-time 5 ifconfig.me');
+        const serverIp = stdout.trim();
+        if (serverIp && isValidIp(serverIp) && !config.firewall.whitelistedIps.includes(serverIp)) {
+            config.firewall.whitelistedIps.push(serverIp);
+            console.log(`[FIREWALL] Auto-whitelisted server IP: ${serverIp}`);
+        }
+    } catch { /* offline — skip */ }
+
     await applyGeoBlock(config.firewall.geoBlock);
     await applyBlacklist(config.firewall.blacklistedIps);
     await applyWhitelist(config.firewall.whitelistedIps);
@@ -49,6 +72,7 @@ export function stopFirewall(): void {
 }
 
 export async function banIp(ip: string, reason: string, durationMs = 3600000): Promise<void> {
+    if (!isValidIp(ip)) { console.log(`[FIREWALL] Rejected invalid IP: ${ip.substring(0, 20)}`); return; }
     const config = getConfig();
     if (config.firewall.whitelistedIps.includes(ip)) return; // never ban whitelisted
 
@@ -63,6 +87,7 @@ export async function banIp(ip: string, reason: string, durationMs = 3600000): P
 }
 
 export async function unbanIp(ip: string): Promise<void> {
+    if (!isValidIp(ip)) return;
     if (_bans.has(ip)) {
         await execAsync(`iptables -D INPUT -s ${ip} -j DROP`).catch(() => {});
         _bans.delete(ip);
@@ -96,7 +121,8 @@ async function applyGeoBlock(countries: string[]): Promise<void> {
         try {
             const { stdout } = await execAsync(`curl -s "https://raw.githubusercontent.com/herrbischoff/country-ip-blocks/master/ipv4/${cc.toLowerCase()}.cidr" 2>/dev/null | head -500`, { timeout: 10000 });
             const cidrs = stdout.trim().split('\n').filter(l => l.match(/^\d/));
-            for (const cidr of cidrs.slice(0, 200)) { // limit to prevent overload
+            for (const cidr of cidrs.slice(0, 200)) {
+                if (!isValidCidr(cidr)) continue;
                 await execAsync(`ipset add shield-geoblock ${cidr} -exist`).catch(() => {});
             }
         } catch {
@@ -109,12 +135,14 @@ async function applyGeoBlock(countries: string[]): Promise<void> {
 
 async function applyBlacklist(ips: string[]): Promise<void> {
     for (const ip of ips) {
+        if (!isValidIp(ip)) continue;
         await execAsync(`iptables -A MC-SHIELD -s ${ip} -j DROP`).catch(() => {});
     }
 }
 
 async function applyWhitelist(ips: string[]): Promise<void> {
     for (const ip of ips) {
+        if (!isValidIp(ip)) continue;
         await execAsync(`iptables -I MC-SHIELD 1 -s ${ip} -j RETURN`).catch(() => {});
     }
 }
@@ -155,7 +183,7 @@ function loadBans(): void {
             const bans: BanRecord[] = JSON.parse(readFileSync(path, 'utf-8'));
             const now = Date.now();
             for (const b of bans) {
-                if (now < b.expiresAt) {
+                if (now < b.expiresAt && isValidIp(b.ip)) {
                     _bans.set(b.ip, b);
                     execAsync(`iptables -A INPUT -s ${b.ip} -j DROP`).catch(() => {});
                 }

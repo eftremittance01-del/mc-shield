@@ -151,7 +151,7 @@ async function identifyAndBanFlooders(): Promise<void> {
             const parts = line.trim().split(/\s+/);
             const count = parseInt(parts[0]);
             const ip = parts[1];
-            if (count > 50 && ip && !ip.includes('127.0.0.1')) {
+            if (count > 50 && ip && !ip.includes('127.0.0.1') && /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
                 const config = getConfig();
                 if (!config.firewall.whitelistedIps.includes(ip)) {
                     await banIp(ip, `HTTP flood: ${count} connections`, 1800000); // 30 min ban

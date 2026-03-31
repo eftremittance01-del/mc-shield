@@ -3,7 +3,7 @@
 
 import { exec } from 'child_process';
 import { promisify } from 'util';
-import { existsSync, mkdirSync, readdirSync, statSync, copyFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, statSync, copyFileSync, writeFileSync } from 'fs';
 import { join, basename } from 'path';
 import { getConfig } from './config.js';
 import { emitAlert } from './alerts.js';
@@ -63,6 +63,12 @@ export async function runBackup(): Promise<boolean> {
             await execAsync(`cd ${repoDir} && git pull`, { timeout: 30000 });
         }
 
+        // Write .gitignore to prevent sensitive files from ever being committed
+        const gitignorePath = join(repoDir, '.gitignore');
+        if (!existsSync(gitignorePath)) {
+            writeFileSync(gitignorePath, '# Sensitive files — never backup\n*.db\n*.sqlite\n*.sqlite3\n*.key\n*.pem\n');
+        }
+
         // Copy backup targets
         const date = new Date().toISOString().split('T')[0];
         const targetDir = join(repoDir, date);
@@ -109,6 +115,11 @@ function copyDir(src: string, dest: string): void {
             if (entry.isDirectory()) {
                 copyDir(srcPath, destPath);
             } else {
+                // Skip sensitive database files
+                if (entry.name.match(/\.(db|sqlite|sqlite3)$/i)) {
+                    console.log(`[BACKUP] Skipped sensitive file: ${entry.name}`);
+                    continue;
+                }
                 try { copyFileSync(srcPath, destPath); } catch { /* skip files we can't read */ }
             }
         }
